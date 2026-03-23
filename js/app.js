@@ -146,7 +146,7 @@ function activeCurve() {
 
 function recomputeSegments(curve) {
   if (curve && curve.type === 'spline') {
-    curve.segments = catmullRomToSegments(curve.points, curve.closed);
+    curve.segments = naturalCubicToSegments(curve.points, curve.closed);
   }
 }
 

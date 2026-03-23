@@ -508,7 +508,7 @@ function updateFontPreview() {
       if (curve.type === 'bezier') {
         drawBezierCurve(pctx, mapped, { width: strokeW, glow: false, color: C.curve });
       } else {
-        var segs = catmullRomToSegments(mapped, curve.closed);
+        var segs = naturalCubicToSegments(mapped, curve.closed);
         drawSplineCurve(pctx, segs, { width: strokeW, glow: false, color: C.curve });
       }
     });
@@ -582,7 +582,7 @@ function _renderBigPreview(text) {
         if (curve.type === 'bezier') {
           drawBezierCurve(pctx, mapped, { width: strokeW, glow: false, color: C.curve });
         } else {
-          var segs = catmullRomToSegments(mapped, curve.closed);
+          var segs = naturalCubicToSegments(mapped, curve.closed);
           drawSplineCurve(pctx, segs, { width: strokeW, glow: false, color: C.curve });
         }
       });

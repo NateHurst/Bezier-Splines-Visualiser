@@ -88,31 +88,119 @@ function sampleBezier(points, steps) {
   return r;
 }
 
-// ─── Catmull-Rom → Bezier segments (3D-aware) ────────────────────────────────
+// ─── Natural Cubic Spline → Bezier segments (C², 3D-aware) ──────────────────
+//
+// Enforces C² continuity by solving the tridiagonal system:
+//   M[i-1] + 4·M[i] + M[i+1] = 6·(P[i+1] − 2·P[i] + P[i-1])
+// for the second derivatives M[i] at each knot.
+// Natural (open) BCs: M[0] = M[n-1] = 0.
+// Closed curves use a cyclic tridiagonal system (Sherman-Morrison).
+//
+// Bezier control points for segment P[i]→P[i+1]:
+//   B0 = P[i]
+//   B1 = P[i] + (P[i+1]−P[i])/3 − M[i]/9  − M[i+1]/18
+//   B2 = P[i+1] − (P[i+1]−P[i])/3 − M[i]/18 − M[i+1]/9
+//   B3 = P[i+1]
 
-function catmullRomToSegments(knots, closed) {
-  if (knots.length < 2) return [];
-  const K = knots;
-  const n = K.length;
-  let ext;
-  if (closed && n >= 3) {
-    // Wrap: use last knot as phantom start, first two knots as phantom end
-    ext = [K[n-1], ...K, K[0], K[1]];
-  } else {
-    ext = [
-      { x: 2*K[0].x - K[1].x,         y: 2*K[0].y - K[1].y,         z: 2*(K[0].z||0) - (K[1].z||0) },
-      ...K,
-      { x: 2*K[n-1].x - K[n-2].x,     y: 2*K[n-1].y - K[n-2].y,     z: 2*(K[n-1].z||0) - (K[n-2].z||0) },
-    ];
+// Solve the open (natural) system for a single scalar component.
+// Returns array of n second-derivative values; M[0]=M[n-1]=0.
+function _openNaturalM(P) {
+  const n = P.length;
+  const M = new Array(n).fill(0);
+  if (n <= 2) return M;
+  const m = n - 2;                   // number of interior unknowns
+
+  // Build RHS
+  const b = new Array(m).fill(4);   // main diagonal (all 4)
+  const d = new Array(m);
+  for (let i = 0; i < m; i++) d[i] = 6 * (P[i+2] - 2*P[i+1] + P[i]);
+
+  // Forward sweep — eliminate lower diagonal (all 1s)
+  for (let i = 1; i < m; i++) {
+    const w = 1 / b[i-1];
+    b[i] -= w;           // b[i] = b[i] − w·upper[i-1];  upper = 1
+    d[i] -= w * d[i-1];
   }
+
+  // Back substitution
+  M[m] = d[m-1] / b[m-1];                            // M[n-2]
+  for (let i = m-2; i >= 0; i--) M[i+1] = (d[i] - M[i+2]) / b[i];
+  return M;
+}
+
+// Solve the cyclic (closed) system for a single scalar component.
+// Uses Sherman-Morrison: removes the corner entries via a rank-1 correction.
+function _closedNaturalM(P) {
+  const n = P.length;
+
+  const rhs = new Array(n);
+  for (let i = 0; i < n; i++)
+    rhs[i] = 6 * (P[(i+1)%n] - 2*P[i] + P[(i-1+n)%n]);
+
+  if (n === 2) {
+    // 2×2: [4,2; 2,4]·M = rhs
+    const det = 12;
+    return [(4*rhs[0] - 2*rhs[1])/det, (4*rhs[1] - 2*rhs[0])/det];
+  }
+
+  // Sherman-Morrison: A = B + u·vᵀ
+  // Choose γ = −4 so B[0][0] = 8, B[n-1][n-1] = 4.25, corners become 0.
+  const gamma = -4;
+  const bDiag = new Array(n).fill(4);
+  bDiag[0]   -= gamma;        // 8
+  bDiag[n-1] -= 1 / gamma;   // 4.25
+
+  const uVec = new Array(n).fill(0); uVec[0] = gamma; uVec[n-1] = 1;
+  const vVec = new Array(n).fill(0); vVec[0] = 1;     vVec[n-1] = 1 / gamma;
+
+  function solveTridiag(diag, rhs) {
+    const nn = diag.length;
+    const b = [...diag], d = [...rhs];
+    for (let i = 1; i < nn; i++) {
+      const w = 1 / b[i-1];
+      b[i] -= w;
+      d[i] -= w * d[i-1];
+    }
+    const x = new Array(nn);
+    x[nn-1] = d[nn-1] / b[nn-1];
+    for (let i = nn-2; i >= 0; i--) x[i] = (d[i] - x[i+1]) / b[i];
+    return x;
+  }
+
+  const y = solveTridiag(bDiag, rhs);
+  const q = solveTridiag(bDiag, uVec);
+
+  const vtY = vVec[0]*y[0] + vVec[n-1]*y[n-1];
+  const vtQ = vVec[0]*q[0] + vVec[n-1]*q[n-1];
+  const fac = vtY / (1 + vtQ);
+
+  return y.map((yi, i) => yi - fac * q[i]);
+}
+
+function naturalCubicToSegments(knots, closed) {
+  const n = knots.length;
+  if (n < 2) return [];
+
+  // Solve second derivatives per component
+  function getM(coord) {
+    const P = knots.map(k => k[coord] || 0);
+    return closed ? _closedNaturalM(P) : _openNaturalM(P);
+  }
+  const Mx = getM('x'), My = getM('y'), Mz = getM('z');
+
+  const numSegs = closed ? n : n - 1;
   const segs = [];
-  for (let i = 1; i < ext.length - 2; i++) {
-    const [p0, p1, p2, p3] = [ext[i-1], ext[i], ext[i+1], ext[i+2]];
+  for (let i = 0; i < numSegs; i++) {
+    const j = (i + 1) % n;
+    const [p0x, p0y, p0z] = [knots[i].x, knots[i].y, knots[i].z||0];
+    const [p1x, p1y, p1z] = [knots[j].x, knots[j].y, knots[j].z||0];
+    const [m0x, m0y, m0z] = [Mx[i], My[i], Mz[i]];
+    const [m1x, m1y, m1z] = [Mx[j], My[j], Mz[j]];
     segs.push([
-      { x: p1.x, y: p1.y, z: p1.z||0 },
-      { x: p1.x + (p2.x-p0.x)/6, y: p1.y + (p2.y-p0.y)/6, z: (p1.z||0) + ((p2.z||0)-(p0.z||0))/6 },
-      { x: p2.x - (p3.x-p1.x)/6, y: p2.y - (p3.y-p1.y)/6, z: (p2.z||0) - ((p3.z||0)-(p1.z||0))/6 },
-      { x: p2.x, y: p2.y, z: p2.z||0 },
+      { x: p0x,                                       y: p0y,                                       z: p0z },
+      { x: p0x+(p1x-p0x)/3-m0x/9-m1x/18,             y: p0y+(p1y-p0y)/3-m0y/9-m1y/18,             z: p0z+(p1z-p0z)/3-m0z/9-m1z/18 },
+      { x: p1x-(p1x-p0x)/3-m0x/18-m1x/9,             y: p1y-(p1y-p0y)/3-m0y/18-m1y/9,             z: p1z-(p1z-p0z)/3-m0z/18-m1z/9 },
+      { x: p1x,                                       y: p1y,                                       z: p1z },
     ]);
   }
   return segs;
